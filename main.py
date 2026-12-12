@@ -179,6 +179,37 @@ def check_archive(path):
     return None
 
 
+class Spinner:
+    """Indicador de actividad (|, /, -, barra invertida) para esperas sin barra de progreso. Solo ASCII."""
+
+    FRAMES = "|/-\\"
+
+    def __init__(self, texto):
+        self.texto = texto
+        self._fin = threading.Event()
+        self._hilo = None
+
+    def _girar(self):
+        i = 0
+        while not self._fin.is_set():
+            sys.stdout.write(f"\r{self.FRAMES[i % len(self.FRAMES)]} {self.texto}")
+            sys.stdout.flush()
+            i += 1
+            self._fin.wait(0.15)
+
+    def __enter__(self):
+        self._hilo = threading.Thread(target=self._girar, daemon=True)
+        self._hilo.start()
+        return self
+
+    def __exit__(self, *exc):
+        self._fin.set()
+        self._hilo.join()
+        sys.stdout.write("\r" + " " * (len(self.texto) + 4) + "\r")
+        sys.stdout.flush()
+        return False
+
+
 class SleepGuard:
     """Impide la suspension (y en Windows, el apagado de pantalla) mientras
     dura una transferencia. Llama a stop() al terminar."""
@@ -287,8 +318,30 @@ class Receiver(socketserver.ThreadingTCPServer):
         return dest
 
 
+def hash_parcial(h, path, n, label):
+    """Alimenta el hash h con los primeros n bytes de path, mostrando progreso."""
+    prog = Progress(label, n)
+    hecho = 0
+    with open(path, "rb") as f:
+        while hecho < n:
+            chunk = f.read(min(CHUNK, n - hecho))
+            if not chunk:
+                break
+            h.update(chunk)
+            hecho += len(chunk)
+            prog.update(hecho)
+    prog.update(n, final=True)
+
+
 class ReceiveHandler(socketserver.StreamRequestHandler):
     def handle(self):
+        try:
+            self._atender()
+        except OSError as e:
+            # El emisor pudo cerrar la conexion en cualquier momento (p. ej. Ctrl+C).
+            print(f"\n[x] {self.client_address[0]}: conexion cerrada ({e})")
+
+    def _atender(self):
         srv = self.server
         sock = self.request
         sock.settimeout(SOCK_TIMEOUT)
@@ -330,11 +383,16 @@ class ReceiveHandler(socketserver.StreamRequestHandler):
         part = dest.with_name(dest.name + PART_SUFFIX)
         dest.parent.mkdir(parents=True, exist_ok=True)
 
-        # Archivo completo con el nombre final: ya esta.
+        # Archivo completo con el nombre final: se compara, no se vuelve a enviar.
         # Archivo incompleto con el nombre final (p. ej. de scp/sftp): pasa a .part.
         if dest.exists() and not part.exists():
             have = dest.stat().st_size
             if have == size:
+                if sha256 and file_sha256(dest) != sha256:
+                    send_json(sock, {"status": "error",
+                                     "msg": f"ya existe un {name} distinto con el mismo tamano"})
+                    print(f"\n[X] {name}: ya existe uno distinto con el mismo tamano (no se sobrescribe)")
+                    return
                 send_json(sock, {"status": "done"})
                 print(f"[=] {name}: ya estaba completo, se omite")
                 return
@@ -350,6 +408,11 @@ class ReceiveHandler(socketserver.StreamRequestHandler):
             send_json(sock, {"status": "error",
                              "msg": f"el parcial de {name} es mas grande que el original"})
             return
+
+        # El hash cubre todo el archivo: lo ya recibido antes + lo que llega ahora.
+        h = hashlib.sha256() if sha256 else None
+        if h and offset:
+            hash_parcial(h, part, offset, f"SHA-256 de lo ya recibido {name}")
 
         send_json(sock, {"status": "ok", "offset": offset})
         if offset:
@@ -368,6 +431,8 @@ class ReceiveHandler(socketserver.StreamRequestHandler):
                     if not data:
                         raise ConnectionError("el emisor cerro la conexion")
                     f.write(data)
+                    if h:
+                        h.update(data)
                     remaining -= len(data)
                     prog.update(size - remaining)
             except Exception as e:
@@ -380,22 +445,17 @@ class ReceiveHandler(socketserver.StreamRequestHandler):
             os.fsync(f.fileno())
         prog.update(size, final=True)
 
-        part.rename(dest)
-        if sha256:
-            print(f"[h] {name}: verificando SHA-256...")
-            actual = file_sha256(dest, label=f"SHA-256 {name}")
-            if actual != sha256:
-                corrupto = dest.with_name(dest.name + ".corrupto")
-                os.replace(dest, corrupto)
-                send_json(sock, {"status": "error",
-                                 "msg": "SHA-256 no coincide; el archivo se guardo como .corrupto"})
-                print(f"[X] {name}: SHA-256 NO coincide. Guardado como {corrupto.name}")
-                return
+        if h and h.hexdigest() != sha256:
+            corrupto = dest.with_name(dest.name + ".corrupto")
+            os.replace(part, corrupto)
+            send_json(sock, {"status": "error",
+                             "msg": "SHA-256 no coincide; el archivo se guardo como .corrupto"})
+            print(f"[X] {name}: SHA-256 NO coincide. Guardado como {corrupto.name}")
+            return
+        if h:
             print(f"[h] {name}: SHA-256 correcto")
-        arch = check_archive(dest)
-        if arch is not None:
-            ok, detalle = arch
-            print(f"{'[OK]' if ok else '[!]'} {name}: {detalle}")
+
+        part.rename(dest)
         send_json(sock, {"status": "complete"})
         elapsed = time.monotonic() - t0
         sent = size - offset
@@ -407,6 +467,13 @@ class ReceiveHandler(socketserver.StreamRequestHandler):
         })
         print(f"[OK] {name}: completo ({human(size)}) en {fmt_dur(elapsed)}, "
               f"media {human(rate)}/s")
+
+        # La validacion del ZIP/RAR va despues de confirmar al emisor.
+        with Spinner(f"{name}: validando estructura"):
+            arch = check_archive(dest)
+        if arch is not None:
+            ok, detalle = arch
+            print(f"{'[OK]' if ok else '[!]'} {name}: {detalle}")
 
 
 def cmd_receive(args):
@@ -487,11 +554,12 @@ def send_one(host, port, code, path, name, size, counter=None, sha256=None):
 
     counter (dict opcional) acumula "bytes" enviados y marca "skipped"."""
     with socket.create_connection((host, port), timeout=15) as sock:
-        sock.settimeout(SOCK_TIMEOUT)
+        sock.settimeout(VERIFY_TIMEOUT)  # el receptor puede tardar en preparar la recepcion
         enable_keepalive(sock)
         rfile = sock.makefile("rb")
         send_json(sock, {"code": code, "name": name, "size": size, "sha256": sha256})
-        resp = read_json(rfile)
+        with Spinner(f"{name}: esperando al receptor"):
+            resp = read_json(rfile)
         status = resp.get("status")
 
         if status == "done":
@@ -509,6 +577,7 @@ def send_one(host, port, code, path, name, size, counter=None, sha256=None):
         offset = int(resp["offset"])
         if offset:
             print(f"[>] {name}: reanudando desde {human(offset)}")
+        sock.settimeout(SOCK_TIMEOUT)  # durante el envio: detectar conexiones muertas
         prog = Progress(name, size)
         done = offset
         prog.update(done)
@@ -525,8 +594,9 @@ def send_one(host, port, code, path, name, size, counter=None, sha256=None):
                 prog.update(done)
         prog.update(done, final=True)
 
-        sock.settimeout(VERIFY_TIMEOUT)  # el receptor puede tardar en verificar
-        resp = read_json(rfile)
+        sock.settimeout(VERIFY_TIMEOUT)  # el receptor confirma tras verificar
+        with Spinner(f"{name}: esperando confirmacion del receptor"):
+            resp = read_json(rfile)
         if resp.get("status") != "complete":
             raise ConnectionError(f"el receptor no confirmo: {resp}")
         print(f"[OK] {name}: completo")
@@ -583,7 +653,8 @@ def send_files(args, files, rows, failed):
                     break
                 print(f"\n[~] Conexion perdida ({e}). Reintento {attempt} en {RETRY_WAIT} s...")
                 try:
-                    time.sleep(RETRY_WAIT)
+                    with Spinner(f"esperando {RETRY_WAIT} s antes de reintentar"):
+                        time.sleep(RETRY_WAIT)
                 except KeyboardInterrupt:
                     print("\nCancelado. Vuelve a ejecutar el mismo comando para continuar.")
                     return 130

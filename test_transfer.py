@@ -45,13 +45,14 @@ class TransferTestCase(unittest.TestCase):
         path.write_bytes(data)
         return path, data
 
-    def send(self, path, name=None, code=None):
+    def send(self, path, name=None, code=None, sha256=None):
         """Envio con reintentos, como lo haria el emisor real ante cortes."""
         last = None
         for _ in range(50):
             try:
                 return main.send_one("127.0.0.1", self.port, code or self.code,
-                                     path, name or path.name, path.stat().st_size)
+                                     path, name or path.name, path.stat().st_size,
+                                     sha256=sha256)
             except ConnectionError as e:  # p. ej. receptor aun ocupado
                 last = e
                 time.sleep(0.1)
@@ -145,6 +146,31 @@ class TestVerificacion(TransferTestCase):
                           path, path.name, path.stat().st_size, sha256="0" * 64)
         self.assertFalse((self.recv_dir / "f.bin").exists())
         self.assertTrue((self.recv_dir / "f.bin.corrupto").exists())
+
+    def test_mismo_nombre_y_tamano_distinto_no_se_sobrescribe(self):
+        path, data = self.make_file("g.bin", 2 * MB)
+        (self.recv_dir / "g.bin").write_bytes(os.urandom(2 * MB))
+        before = self.recv("g.bin")
+        with self.assertRaises(PermissionError):
+            main.send_one("127.0.0.1", self.port, self.code, path, path.name,
+                          len(data), sha256=main.file_sha256(path))
+        self.assertEqual(self.recv("g.bin"), before)
+
+    def test_reanuda_con_sha256_y_completa_bien(self):
+        path, data = self.make_file("h.bin", 3 * MB)
+        half = len(data) // 2
+        sha = main.file_sha256(path)
+        sock = socket.create_connection(("127.0.0.1", self.port), timeout=10)
+        rfile = sock.makefile("rb")
+        main.send_json(sock, {"code": self.code, "name": "h.bin",
+                              "size": len(data), "sha256": sha})
+        self.assertEqual(main.read_json(rfile)["status"], "ok")
+        sock.sendall(data[:half])
+        rfile.close()
+        sock.shutdown(socket.SHUT_RDWR)
+        sock.close()
+        self.assertTrue(self.send(path, sha256=sha))
+        self.assertEqual(self.recv("h.bin"), data)
 
     def test_zip_valido_y_danado(self):
         import zipfile
