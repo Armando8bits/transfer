@@ -1,0 +1,23 @@
+# Python: cache y compilados
+__pycache__/
+*.py[cod]
+
+# Archivos temporales de transferencia incompletos
+*.part
+
+# Entornos virtuales
+.venv/
+venv/
+
+# Configuracion local y secretos
+.env
+*.local
+
+# Editores e IDEs
+.vscode/
+.idea/
+
+# Sistema operativo
+Thumbs.db
+desktop.ini
+.DS_Store
