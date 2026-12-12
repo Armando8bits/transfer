@@ -15,21 +15,27 @@ que hayan quedado de scp/sftp con el mismo nombre.
 """
 
 import argparse
+import hashlib
 import hmac
 import json
 import os
 import secrets
+import shutil
+import signal
 import socket
 import socketserver
+import subprocess
 import sys
 import threading
 import time
+import zipfile
 from pathlib import Path, PurePosixPath
 
 DEFAULT_PORT = 5001
 CHUNK = 1024 * 1024  # 1 MiB
 SOCK_TIMEOUT = 60  # segundos sin datos antes de dar la conexion por muerta
 RETRY_WAIT = 5  # segundos entre reintentos
+VERIFY_TIMEOUT = 3600  # segundos que el emisor espera la verificacion del receptor
 PART_SUFFIX = ".part"
 
 
@@ -49,6 +55,17 @@ def fmt_eta(seconds):
     h, rem = divmod(seconds, 3600)
     m, s = divmod(rem, 60)
     return f"{h}:{m:02d}:{s:02d}" if h else f"{m:02d}:{s:02d}"
+
+
+def fmt_dur(seconds):
+    seconds = int(round(seconds))
+    h, rem = divmod(seconds, 3600)
+    m, s = divmod(rem, 60)
+    if h:
+        return f"{h} h {m} min"
+    if m:
+        return f"{m} min {s} s"
+    return f"{s} s"
 
 
 def enable_keepalive(sock):
@@ -84,6 +101,164 @@ def local_ip():
         s.close()
 
 
+def print_summary(rows, title):
+    """rows: dicts con name, size, sent, secs y note."""
+    if not rows:
+        return
+    print(f"\n{title}")
+    print(f"  {'archivo':<38} {'tamano':>10} {'transf.':>10} {'tiempo':>14} {'media':>12}  nota")
+    total_sent = 0
+    total_secs = 0.0
+    for r in rows:
+        rate = r["sent"] / r["secs"] if r["secs"] > 0 else 0
+        name = r["name"] if len(r["name"]) <= 38 else "..." + r["name"][-35:]
+        print(f"  {name:<38} {human(r['size']):>10} {human(r['sent']):>10} "
+              f"{fmt_dur(r['secs']):>14} {human(rate) + '/s':>12}  {r['note']}")
+        total_sent += r["sent"]
+        total_secs += r["secs"]
+    rate = total_sent / total_secs if total_secs > 0 else 0
+    print(f"  Total: {human(total_sent)} en {fmt_dur(total_secs)}, "
+          f"media {human(rate)}/s")
+
+
+# ------------------------------------------------- bloqueo de suspension
+
+# ---------------------------------------------- verificacion de integridad
+
+def file_sha256(path, label=None):
+    """SHA-256 de un archivo. Si se da label, muestra el progreso."""
+    size = os.path.getsize(path)
+    prog = Progress(label, size) if label else None
+    h = hashlib.sha256()
+    done = 0
+    with open(path, "rb") as f:
+        while True:
+            chunk = f.read(CHUNK)
+            if not chunk:
+                break
+            h.update(chunk)
+            done += len(chunk)
+            if prog:
+                prog.update(done)
+    if prog:
+        prog.update(size, final=True)
+    return h.hexdigest()
+
+
+def check_archive(path):
+    """Valida ZIP y RAR sin paquetes nuevos.
+
+    Devuelve (ok, detalle), o None si el tipo no es ZIP ni RAR."""
+    ext = path.suffix.lower()
+    if ext == ".zip":
+        try:
+            with zipfile.ZipFile(path) as z:
+                dano = z.testzip()
+                n = len(z.infolist())
+        except Exception as e:
+            return False, f"ZIP no valido: {e}"
+        if dano:
+            return False, f"ZIP con entrada danada: {dano}"
+        return True, f"ZIP valido ({n} entradas, CRC correcto)"
+    if ext == ".rar":
+        with open(path, "rb") as f:
+            cabecera = f.read(7)
+        if not cabecera.startswith(b"Rar!\x1a\x07"):
+            return False, "RAR no valido: cabecera incorrecta"
+        herramienta = None
+        if shutil.which("unrar"):
+            herramienta = ["unrar", "t", "-idq", str(path)]
+        elif shutil.which("7z"):
+            herramienta = ["7z", "t", str(path)]
+        if herramienta is None:
+            return True, "RAR: cabecera correcta (instala unrar o 7z para verificar el contenido)"
+        r = subprocess.run(herramienta, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        if r.returncode == 0:
+            return True, f"RAR valido (verificado con {herramienta[0]})"
+        return False, f"RAR danado (verificado con {herramienta[0]})"
+    return None
+
+
+class SleepGuard:
+    """Impide la suspension (y en Windows, el apagado de pantalla) mientras
+    dura una transferencia. Llama a stop() al terminar."""
+
+    def __init__(self):
+        self.kind = None
+        self.proc = None
+        self.active = False
+
+    def start(self):
+        if sys.platform == "win32":
+            try:
+                import ctypes
+                ES_CONTINUOUS = 0x80000000
+                ES_SYSTEM_REQUIRED = 0x00000001
+                ES_DISPLAY_REQUIRED = 0x00000002
+                previo = ctypes.windll.kernel32.SetThreadExecutionState(
+                    ES_CONTINUOUS | ES_SYSTEM_REQUIRED | ES_DISPLAY_REQUIRED)
+                self.active = previo != 0  # 0 indica fallo
+                self.kind = "win" if self.active else None
+            except Exception:
+                self.active = False
+        elif shutil.which("systemd-inhibit"):
+            try:
+                self.proc = subprocess.Popen(
+                    ["systemd-inhibit", "--what=sleep:idle", "--mode=block",
+                     "--who=transfer", "--why=Transferencia de archivos en curso",
+                     "sleep", "infinity"],
+                    stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                    start_new_session=True)
+                time.sleep(0.3)
+                self.active = self.proc.poll() is None
+            except OSError:
+                self.active = False
+        return self.active
+
+    def stop(self):
+        if self.kind == "win":
+            import ctypes
+            ctypes.windll.kernel32.SetThreadExecutionState(0x80000000)  # ES_CONTINUOUS
+        if self.proc is not None and self.proc.poll() is None:
+            try:
+                os.killpg(self.proc.pid, signal.SIGTERM)
+            except OSError:
+                pass
+            try:
+                self.proc.wait(5)
+            except subprocess.TimeoutExpired:
+                pass
+        self.kind = None
+        self.proc = None
+        self.active = False
+
+
+def check_sleep_guard():
+    """Al inicio: prueba si se puede bloquear la suspension. Si no, avisa y pregunta."""
+    probe = SleepGuard()
+    ok = probe.start()
+    probe.stop()
+    if ok:
+        print("[i] La suspension se bloqueara durante cada transferencia.\n")
+        return
+    print("\n[!] No se pudo bloquear la suspension ni el apagado de pantalla.")
+    print("    Es RESPONSABILIDAD DEL USUARIO desactivarlos mientras dure la")
+    print("    transferencia. Si el equipo se suspende, la copia se corta.")
+    if not sys.stdin.isatty():
+        print("[i] Sin terminal interactiva: se continua con esta advertencia.\n")
+        return
+    while True:
+        r = input("    Ya lo configuraste? [S/N]: ").strip().upper()
+        if r == "S":
+            print("[i] Confirmado: suspension desactivada por el usuario.\n")
+            return
+        if r == "N":
+            print("[!] Continuando. Debes estar atento a evitar suspensiones en AMBOS equipos "
+                  "durante la transferencia.\n")
+            return
+        print("    Responde S o N.")
+
+
 # ------------------------------------------------------------------ receptor
 
 class Receiver(socketserver.ThreadingTCPServer):
@@ -96,6 +271,7 @@ class Receiver(socketserver.ThreadingTCPServer):
         self.code = code
         self.locks = {}
         self.locks_guard = threading.Lock()
+        self.results = []  # estadisticas de los archivos recibidos completos
 
     def lock_for(self, path):
         with self.locks_guard:
@@ -126,7 +302,7 @@ class ReceiveHandler(socketserver.StreamRequestHandler):
 
         if not hmac.compare_digest(str(hdr.get("code", "")), srv.code):
             send_json(sock, {"status": "error", "msg": "codigo incorrecto"})
-            print(f"[!] {peer}: codigo incorrecto, conexion rechazada")
+            print(f"\n[!] {peer}: codigo incorrecto, conexion rechazada")
             return
 
         try:
@@ -142,12 +318,15 @@ class ReceiveHandler(socketserver.StreamRequestHandler):
             send_json(sock, {"status": "busy"})
             return
 
+        guard = SleepGuard()
+        guard.start()
         try:
-            self.receive_file(sock, name, size, dest)
+            self.receive_file(sock, name, size, dest, hdr.get("sha256"))
         finally:
+            guard.stop()
             lock.release()
 
-    def receive_file(self, sock, name, size, dest):
+    def receive_file(self, sock, name, size, dest, sha256=None):
         part = dest.with_name(dest.name + PART_SUFFIX)
         dest.parent.mkdir(parents=True, exist_ok=True)
 
@@ -178,7 +357,10 @@ class ReceiveHandler(socketserver.StreamRequestHandler):
         else:
             print(f"[>] {name}: recibiendo {human(size)}")
 
+        t0 = time.monotonic()
+        prog = Progress(name, size)
         remaining = size - offset
+        prog.update(offset)
         with open(part, "ab") as f:
             try:
                 while remaining > 0:
@@ -187,18 +369,44 @@ class ReceiveHandler(socketserver.StreamRequestHandler):
                         raise ConnectionError("el emisor cerro la conexion")
                     f.write(data)
                     remaining -= len(data)
+                    prog.update(size - remaining)
             except Exception as e:
                 f.flush()
                 got = size - remaining
-                print(f"[x] {name}: conexion interrumpida en {human(got)} "
+                print(f"\n[x] {name}: conexion interrumpida en {human(got)} "
                       f"({got * 100 // max(size, 1)}%): {e}")
                 return
             f.flush()
             os.fsync(f.fileno())
+        prog.update(size, final=True)
 
         part.rename(dest)
+        if sha256:
+            print(f"[h] {name}: verificando SHA-256...")
+            actual = file_sha256(dest, label=f"SHA-256 {name}")
+            if actual != sha256:
+                corrupto = dest.with_name(dest.name + ".corrupto")
+                os.replace(dest, corrupto)
+                send_json(sock, {"status": "error",
+                                 "msg": "SHA-256 no coincide; el archivo se guardo como .corrupto"})
+                print(f"[X] {name}: SHA-256 NO coincide. Guardado como {corrupto.name}")
+                return
+            print(f"[h] {name}: SHA-256 correcto")
+        arch = check_archive(dest)
+        if arch is not None:
+            ok, detalle = arch
+            print(f"{'[OK]' if ok else '[!]'} {name}: {detalle}")
         send_json(sock, {"status": "complete"})
-        print(f"[OK] {name}: completo ({human(size)})")
+        elapsed = time.monotonic() - t0
+        sent = size - offset
+        rate = sent / elapsed if elapsed > 0 else 0
+        self.server.results.append({
+            "name": name, "size": size, "sent": sent, "secs": elapsed,
+            "note": ", ".join(n for n in ["reanudado" if offset else "",
+                                          "verificado SHA-256" if sha256 else ""] if n),
+        })
+        print(f"[OK] {name}: completo ({human(size)}) en {fmt_dur(elapsed)}, "
+              f"media {human(rate)}/s")
 
 
 def cmd_receive(args):
@@ -206,6 +414,7 @@ def cmd_receive(args):
     root.mkdir(parents=True, exist_ok=True)
     code = args.code or f"{secrets.randbelow(10**6):06d}"
 
+    check_sleep_guard()
     srv = Receiver(("0.0.0.0", args.port), root, code)
     ip = local_ip()
     print("=" * 60)
@@ -223,6 +432,7 @@ def cmd_receive(args):
         print("\nReceptor detenido.")
     finally:
         srv.server_close()
+        print_summary(srv.results, "Resumen de la sesion de recepcion:")
 
 
 # -------------------------------------------------------------------- emisor
@@ -272,18 +482,22 @@ class Progress:
             sys.stdout.write("\n")
 
 
-def send_one(host, port, code, path, name, size):
-    """Intenta enviar un archivo una vez. Devuelve True si termino."""
+def send_one(host, port, code, path, name, size, counter=None, sha256=None):
+    """Intenta enviar un archivo una vez. Devuelve True si termino.
+
+    counter (dict opcional) acumula "bytes" enviados y marca "skipped"."""
     with socket.create_connection((host, port), timeout=15) as sock:
         sock.settimeout(SOCK_TIMEOUT)
         enable_keepalive(sock)
         rfile = sock.makefile("rb")
-        send_json(sock, {"code": code, "name": name, "size": size})
+        send_json(sock, {"code": code, "name": name, "size": size, "sha256": sha256})
         resp = read_json(rfile)
         status = resp.get("status")
 
         if status == "done":
             print(f"[=] {name}: ya estaba completo en el receptor")
+            if counter is not None:
+                counter["skipped"] = True
             return True
         if status == "busy":
             raise ConnectionError("el receptor aun esta cerrando la conexion anterior")
@@ -306,14 +520,74 @@ def send_one(host, port, code, path, name, size):
                     raise IOError("el archivo local se acorto durante el envio")
                 sock.sendall(chunk)
                 done += len(chunk)
+                if counter is not None:
+                    counter["bytes"] += len(chunk)
                 prog.update(done)
         prog.update(done, final=True)
 
+        sock.settimeout(VERIFY_TIMEOUT)  # el receptor puede tardar en verificar
         resp = read_json(rfile)
         if resp.get("status") != "complete":
             raise ConnectionError(f"el receptor no confirmo: {resp}")
         print(f"[OK] {name}: completo")
         return True
+
+
+def send_files(args, files, rows, failed):
+    """Envia cada archivo con reintentos. Devuelve 0, o 130 si se cancela."""
+    for path, name, size in files:
+        try:
+            sha = file_sha256(path, label=f"SHA-256 {name}")
+        except KeyboardInterrupt:
+            print("\nCancelado. Vuelve a ejecutar el mismo comando para continuar.")
+            return 130
+        except OSError as e:
+            print(f"\n[!] {name}: no se pudo leer ({e})")
+            failed.append(name)
+            rows.append({"name": name, "size": size, "sent": 0, "secs": 0,
+                         "note": f"FALLIDO: {e}"})
+            continue
+        attempt = 0
+        counter = {"bytes": 0, "skipped": False}
+        t0 = time.monotonic()
+        while True:
+            attempt += 1
+            try:
+                send_one(args.host, args.port, args.code, path, name, size, counter, sha256=sha)
+                if counter["skipped"]:
+                    note = "omitido (ya estaba)"
+                else:
+                    notas = ["verificado SHA-256"]
+                    if attempt > 1:
+                        notas.append(f"reconexiones: {attempt - 1}")
+                    note = ", ".join(notas)
+                rows.append({"name": name, "size": size, "sent": counter["bytes"],
+                             "secs": time.monotonic() - t0, "note": note})
+                break
+            except PermissionError as e:
+                print(f"\n[!] {name}: {e}")
+                failed.append(name)
+                rows.append({"name": name, "size": size, "sent": counter["bytes"],
+                             "secs": time.monotonic() - t0, "note": f"FALLIDO: {e}"})
+                break
+            except KeyboardInterrupt:
+                print("\nCancelado. Vuelve a ejecutar el mismo comando para continuar.")
+                return 130
+            except Exception as e:
+                if args.max_retries and attempt >= args.max_retries:
+                    print(f"\n[!] {name}: se agotaron los reintentos ({e})")
+                    failed.append(name)
+                    rows.append({"name": name, "size": size, "sent": counter["bytes"],
+                                 "secs": time.monotonic() - t0,
+                                 "note": "FALLIDO: reintentos agotados"})
+                    break
+                print(f"\n[~] Conexion perdida ({e}). Reintento {attempt} en {RETRY_WAIT} s...")
+                try:
+                    time.sleep(RETRY_WAIT)
+                except KeyboardInterrupt:
+                    print("\nCancelado. Vuelve a ejecutar el mismo comando para continuar.")
+                    return 130
+    return 0
 
 
 def cmd_send(args):
@@ -324,40 +598,25 @@ def cmd_send(args):
     total = sum(s for _, _, s in files)
     print(f"{len(files)} archivo(s), {human(total)} en total -> {args.host}:{args.port}\n")
 
+    check_sleep_guard()
+    rows = []
     failed = []
-    for path, name, size in files:
-        attempt = 0
-        while True:
-            attempt += 1
-            try:
-                send_one(args.host, args.port, args.code, path, name, size)
-                break
-            except PermissionError as e:
-                print(f"\n[!] {name}: {e}")
-                failed.append(name)
-                break
-            except KeyboardInterrupt:
-                print("\nCancelado. Vuelve a ejecutar el mismo comando para continuar.")
-                return 130
-            except Exception as e:
-                if args.max_retries and attempt >= args.max_retries:
-                    print(f"\n[!] {name}: se agotaron los reintentos ({e})")
-                    failed.append(name)
-                    break
-                print(f"\n[~] Conexion perdida ({e}). Reintento {attempt} en {RETRY_WAIT} s...")
-                try:
-                    time.sleep(RETRY_WAIT)
-                except KeyboardInterrupt:
-                    print("\nCancelado. Vuelve a ejecutar el mismo comando para continuar.")
-                    return 130
+    guard = SleepGuard()
+    guard.start()
+    try:
+        code = send_files(args, files, rows, failed)
+    finally:
+        guard.stop()
 
-    print()
+    print_summary(rows, "Resumen del envio:")
+    if code:
+        return code
     if failed:
-        print("No se pudieron enviar:")
+        print("\nNo se pudieron enviar:")
         for n in failed:
             print("  -", n)
         return 1
-    print("Todo enviado correctamente.")
+    print("\nTodo enviado correctamente.")
     return 0
 
 

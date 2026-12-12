@@ -129,5 +129,46 @@ class TestSeguridad(TransferTestCase):
         self.assertIn(self.recv_dir.resolve(), dest.parents)
 
 
+class TestVerificacion(TransferTestCase):
+
+    def test_sha_correcto_se_acepta(self):
+        path, data = self.make_file("e.bin", 2 * MB)
+        sha = main.file_sha256(path)
+        self.assertTrue(main.send_one("127.0.0.1", self.port, self.code,
+                                      path, path.name, len(data), sha256=sha))
+        self.assertEqual(self.recv("e.bin"), data)
+
+    def test_sha_incorrecto_descarta_el_archivo(self):
+        path, _ = self.make_file("f.bin", 2 * MB)
+        with self.assertRaises(ConnectionError):
+            main.send_one("127.0.0.1", self.port, self.code,
+                          path, path.name, path.stat().st_size, sha256="0" * 64)
+        self.assertFalse((self.recv_dir / "f.bin").exists())
+        self.assertTrue((self.recv_dir / "f.bin.corrupto").exists())
+
+    def test_zip_valido_y_danado(self):
+        import zipfile
+        zpath = self.src_dir / "ok.zip"
+        with zipfile.ZipFile(zpath, "w") as z:
+            z.writestr("a.txt", "hola " * 1000)
+        ok, _ = main.check_archive(zpath)
+        self.assertTrue(ok)
+        bad = self.src_dir / "malo.zip"
+        bad.write_bytes(os.urandom(4096))
+        ok, _ = main.check_archive(bad)
+        self.assertFalse(ok)
+
+    def test_rar_con_cabecera_incorrecta(self):
+        p = self.src_dir / "x.rar"
+        p.write_bytes(b"no es rar" * 10)
+        ok, _ = main.check_archive(p)
+        self.assertFalse(ok)
+
+    def test_otro_tipo_no_se_valida(self):
+        p = self.src_dir / "t.txt"
+        p.write_text("x")
+        self.assertIsNone(main.check_archive(p))
+
+
 if __name__ == "__main__":
     unittest.main()
