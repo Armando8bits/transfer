@@ -210,6 +210,10 @@ class Spinner:
         return False
 
 
+_BLOQUEOS_ACTIVOS = []
+_BLOQUEOS_LOCK = threading.Lock()
+
+
 class SleepGuard:
     """Impide la suspension (y en Windows, el apagado de pantalla) mientras
     dura una transferencia. Llama a stop() al terminar."""
@@ -220,6 +224,7 @@ class SleepGuard:
         self.active = False
 
     def start(self):
+        self._registrar(True)
         if sys.platform == "win32":
             try:
                 import ctypes
@@ -246,7 +251,15 @@ class SleepGuard:
                 self.active = False
         return self.active
 
+    def _registrar(self, activo):
+        with _BLOQUEOS_LOCK:
+            if activo and self not in _BLOQUEOS_ACTIVOS:
+                _BLOQUEOS_ACTIVOS.append(self)
+            elif not activo and self in _BLOQUEOS_ACTIVOS:
+                _BLOQUEOS_ACTIVOS.remove(self)
+
     def stop(self):
+        self._registrar(False)
         if self.kind == "win":
             import ctypes
             ctypes.windll.kernel32.SetThreadExecutionState(0x80000000)  # ES_CONTINUOUS
@@ -262,6 +275,25 @@ class SleepGuard:
         self.kind = None
         self.proc = None
         self.active = False
+
+
+def liberar_bloqueos():
+    """Libera todos los bloqueos abiertos (usado al detener el programa)."""
+    with _BLOQUEOS_LOCK:
+        pendientes = list(_BLOQUEOS_ACTIVOS)
+    for g in pendientes:
+        g.stop()
+
+
+def _señal_de_parada(signum, frame):
+    # Convierte SIGTERM/SIGHUP (p. ej. cerrar la terminal) en una salida ordenada.
+    raise KeyboardInterrupt
+
+
+def registrar_senales():
+    for nombre in ("SIGTERM", "SIGHUP"):
+        if hasattr(signal, nombre):
+            signal.signal(getattr(signal, nombre), _señal_de_parada)
 
 
 def check_sleep_guard():
@@ -493,11 +525,13 @@ def cmd_receive(args):
     print()
     print(" Ctrl+C para detener.")
     print("=" * 60)
+    registrar_senales()
     try:
         srv.serve_forever()
     except KeyboardInterrupt:
         print("\nReceptor detenido.")
     finally:
+        liberar_bloqueos()
         srv.server_close()
         print_summary(srv.results, "Resumen de la sesion de recepcion:")
 
@@ -527,6 +561,7 @@ class Progress:
         self.size = size
         self.last_print = 0
         self.window = []  # (tiempo, bytes) para velocidad de los ultimos ~10 s
+        self.frame = 0  # fotograma del indicador de actividad (| / - \)
 
     def update(self, done, final=False):
         now = time.monotonic()
@@ -541,7 +576,9 @@ class Progress:
         eta = (self.size - done) / speed if speed > 0 else None
         pct = done * 100 / self.size if self.size else 100
         short = self.name if len(self.name) <= 40 else "..." + self.name[-37:]
-        line = (f"\r{short:<40} {pct:5.1f}%  {human(done):>10} / {human(self.size):<10}"
+        frame = Spinner.FRAMES[self.frame % len(Spinner.FRAMES)]
+        self.frame += 1
+        line = (f"\r{frame} {short:<40} {pct:5.1f}%  {human(done):>10} / {human(self.size):<10}"
                 f" {human(speed):>10}/s  ETA {fmt_eta(eta)}")
         sys.stdout.write(line)
         sys.stdout.flush()
@@ -662,6 +699,7 @@ def send_files(args, files, rows, failed):
 
 
 def cmd_send(args):
+    registrar_senales()
     files = collect_files(args.paths)
     if not files:
         print("No hay archivos para enviar.")
@@ -677,7 +715,7 @@ def cmd_send(args):
     try:
         code = send_files(args, files, rows, failed)
     finally:
-        guard.stop()
+        liberar_bloqueos()
 
     print_summary(rows, "Resumen del envio:")
     if code:
